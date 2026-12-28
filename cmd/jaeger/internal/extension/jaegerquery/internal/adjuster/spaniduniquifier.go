@@ -11,6 +11,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/jaegertracing/jaeger/internal/jptrace"
+	"github.com/jaegertracing/jaeger/internal/telemetry/otelsemconv"
 )
 
 var errTooManySpans = errors.New("cannot assign unique span ID, too many spans in the trace")
@@ -26,17 +27,17 @@ var errTooManySpans = errors.New("cannot assign unique span ID, too many spans i
 func DeduplicateClientServerSpanIDs() Adjuster {
 	return Func(func(traces ptrace.Traces) {
 		adjuster := spanIDDeduper{
-			hasClientSpanByID: make(map[pcommon.SpanID]bool),
-			maxUsedID:         pcommon.NewSpanIDEmpty(),
+			clientResourceByID: make(map[pcommon.SpanID]int),
+			maxUsedID:          pcommon.NewSpanIDEmpty(),
 		}
 		adjuster.adjust(traces)
 	})
 }
 
 type spanIDDeduper struct {
-	// A key's presence means the span ID is in use; its value says whether a client span uses it.
-	hasClientSpanByID map[pcommon.SpanID]bool
-	maxUsedID         pcommon.SpanID
+	// Each used ID maps to its client resource index, or -1 if it has no client.
+	clientResourceByID map[pcommon.SpanID]int
+	maxUsedID          pcommon.SpanID
 }
 
 func (d *spanIDDeduper) adjust(traces ptrace.Traces) {
@@ -44,7 +45,7 @@ func (d *spanIDDeduper) adjust(traces ptrace.Traces) {
 	d.uniquifyServerSpanIDs(traces)
 }
 
-// groupSpansByID records every span ID in the trace and whether a client span uses it.
+// groupSpansByID records every span ID in the trace and its client resource, if any.
 func (d *spanIDDeduper) groupSpansByID(traces ptrace.Traces) {
 	resourceSpans := traces.ResourceSpans()
 	for i := 0; i < resourceSpans.Len(); i++ {
@@ -56,18 +57,30 @@ func (d *spanIDDeduper) groupSpansByID(traces ptrace.Traces) {
 			for k := 0; k < spans.Len(); k++ {
 				span := spans.At(k)
 				spanID := span.SpanID()
-				d.hasClientSpanByID[spanID] = d.hasClientSpanByID[spanID] || span.Kind() == ptrace.SpanKindClient
+				if span.Kind() == ptrace.SpanKindClient {
+					d.clientResourceByID[spanID] = i
+				} else if _, used := d.clientResourceByID[spanID]; !used {
+					d.clientResourceByID[spanID] = -1
+				}
 			}
 		}
 	}
 }
 
-func (d *spanIDDeduper) isSharedWithClientSpan(spanID pcommon.SpanID) bool {
-	return d.hasClientSpanByID[spanID]
+type serverReplacement struct {
+	id            pcommon.SpanID
+	clientService string
+}
+
+func serviceName(rs ptrace.ResourceSpans) string {
+	if name, ok := rs.Resource().Attributes().Get(otelsemconv.ServiceNameKey); ok {
+		return name.Str()
+	}
+	return ""
 }
 
 func (d *spanIDDeduper) uniquifyServerSpanIDs(traces ptrace.Traces) {
-	oldToNewSpanIDs := make(map[pcommon.SpanID]pcommon.SpanID)
+	replacements := make(map[pcommon.SpanID]serverReplacement)
 	resourceSpans := traces.ResourceSpans()
 	for i := 0; i < resourceSpans.Len(); i++ {
 		rs := resourceSpans.At(i)
@@ -77,43 +90,59 @@ func (d *spanIDDeduper) uniquifyServerSpanIDs(traces ptrace.Traces) {
 			spans := ss.Spans()
 			for k := 0; k < spans.Len(); k++ {
 				span := spans.At(k)
-				// only replace span IDs for server-side spans that share the ID with something else
-				if span.Kind() == ptrace.SpanKindServer && d.isSharedWithClientSpan(span.SpanID()) {
-					newID, err := d.makeUniqueSpanID()
-					if err != nil {
-						jptrace.AddWarnings(span, err.Error())
-						continue
-					}
-					oldToNewSpanIDs[span.SpanID()] = newID
-					span.SetParentSpanID(span.SpanID()) // previously shared ID is the new parent
-					span.SetSpanID(newID)
+				if span.Kind() != ptrace.SpanKindServer {
+					continue
 				}
+				clientIndex := d.clientResourceByID[span.SpanID()]
+				if clientIndex < 0 {
+					continue
+				}
+				newID, err := d.makeUniqueSpanID()
+				if err != nil {
+					jptrace.AddWarnings(span, err.Error())
+					continue
+				}
+				replacement := serverReplacement{id: newID}
+				clientService := serviceName(resourceSpans.At(clientIndex))
+				if serverService := serviceName(rs); serverService != "" && serverService != clientService {
+					replacement.clientService = clientService
+				}
+				replacements[span.SpanID()] = replacement
+				span.SetParentSpanID(span.SpanID()) // previously shared ID is the new parent
+				span.SetSpanID(newID)
 			}
 		}
 	}
-	d.swapParentIDs(traces, oldToNewSpanIDs)
+	if len(replacements) > 0 {
+		d.swapParentIDs(traces, replacements)
+	}
 }
 
 // swapParentIDs corrects ParentSpanID of all spans that are children of the server
 // spans whose IDs we made unique.
 func (*spanIDDeduper) swapParentIDs(
 	traces ptrace.Traces,
-	oldToNewSpanIDs map[pcommon.SpanID]pcommon.SpanID,
+	replacements map[pcommon.SpanID]serverReplacement,
 ) {
 	resourceSpans := traces.ResourceSpans()
 	for i := 0; i < resourceSpans.Len(); i++ {
 		rs := resourceSpans.At(i)
+		service := serviceName(rs)
 		scopeSpans := rs.ScopeSpans()
 		for j := 0; j < scopeSpans.Len(); j++ {
 			ss := scopeSpans.At(j)
 			spans := ss.Spans()
 			for k := 0; k < spans.Len(); k++ {
 				span := spans.At(k)
-				if parentID, ok := oldToNewSpanIDs[span.ParentSpanID()]; ok {
-					if span.SpanID() != parentID {
-						span.SetParentSpanID(parentID)
-					}
+				parent, ok := replacements[span.ParentSpanID()]
+				if !ok || span.SpanID() == parent.id {
+					continue
 				}
+				// Keep a child on the client only when its service distinguishes the two sides.
+				if service != "" && service == parent.clientService {
+					continue
+				}
+				span.SetParentSpanID(parent.id)
 			}
 		}
 	}
@@ -125,7 +154,7 @@ func (*spanIDDeduper) swapParentIDs(
 func (d *spanIDDeduper) makeUniqueSpanID() (pcommon.SpanID, error) {
 	id := incrementSpanID(d.maxUsedID)
 	for id != pcommon.NewSpanIDEmpty() {
-		if _, exists := d.hasClientSpanByID[id]; !exists {
+		if _, exists := d.clientResourceByID[id]; !exists {
 			d.maxUsedID = id
 			return id, nil
 		}

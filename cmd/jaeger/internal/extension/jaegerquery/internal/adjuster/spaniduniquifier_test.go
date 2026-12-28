@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/collector/pdata/ptrace"
 
 	"github.com/jaegertracing/jaeger/internal/jptrace"
+	"github.com/jaegertracing/jaeger/internal/telemetry/otelsemconv"
 )
 
 var (
@@ -64,6 +65,58 @@ func TestSpanIDUniquifierTriggered(t *testing.T) {
 	assert.Equal(t, serverSpan.SpanID(), thirdSpan.ParentSpanID(), "parent of 3rd span should change to new spanID")
 }
 
+func TestSpanIDUniquifierChildServices(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		clientService string
+		serverService string
+		keepOnClient  bool
+	}{
+		{"distinct services", "checkout", "payments", true},
+		{"same service", "checkout", "checkout", false},
+		{"missing client service", "", "payments", false},
+		{"missing server service", "checkout", "", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			traces := ptrace.NewTraces()
+			addSpan := func(service, name string, id pcommon.SpanID) ptrace.Span {
+				rs := traces.ResourceSpans().AppendEmpty()
+				if service != "" {
+					rs.Resource().Attributes().PutStr(otelsemconv.ServiceNameKey, service)
+				}
+				span := rs.ScopeSpans().AppendEmpty().Spans().AppendEmpty()
+				span.SetName(name)
+				span.SetSpanID(id)
+				return span
+			}
+
+			client := addSpan(tt.clientService, "call-payment", clientSpanID)
+			client.SetKind(ptrace.SpanKindClient)
+			encode := addSpan("checkout", "encode-request", pcommon.SpanID{3})
+			encode.SetParentSpanID(clientSpanID)
+			server := addSpan(tt.serverService, "handle-payment", clientSpanID)
+			server.SetKind(ptrace.SpanKindServer)
+			ledger := addSpan(tt.serverService, "ledger-write", pcommon.SpanID{4})
+			ledger.SetParentSpanID(clientSpanID)
+			downstream := addSpan("bank", "deposit", pcommon.SpanID{5})
+			downstream.SetParentSpanID(clientSpanID)
+
+			DeduplicateClientServerSpanIDs().Adjust(traces)
+
+			assert.Equal(t, clientSpanID, client.SpanID())
+			assert.NotEqual(t, clientSpanID, server.SpanID())
+			assert.Equal(t, clientSpanID, server.ParentSpanID())
+			if tt.keepOnClient {
+				assert.Equal(t, clientSpanID, encode.ParentSpanID())
+			} else {
+				assert.Equal(t, server.SpanID(), encode.ParentSpanID())
+			}
+			assert.Equal(t, server.SpanID(), ledger.ParentSpanID())
+			assert.Equal(t, server.SpanID(), downstream.ParentSpanID())
+		})
+	}
+}
+
 func TestSpanIDUniquifierNotTriggered(t *testing.T) {
 	traces := makeTraces()
 	spans := traces.ResourceSpans().At(0).ScopeSpans().At(0).Spans()
@@ -93,7 +146,7 @@ func TestSpanIDUniquifierError(t *testing.T) {
 	maxID := pcommon.SpanID([8]byte{255, 255, 255, 255, 255, 255, 255, 255})
 
 	deduper := &spanIDDeduper{
-		hasClientSpanByID: make(map[pcommon.SpanID]bool),
+		clientResourceByID: make(map[pcommon.SpanID]int),
 		// instead of 0 start at the last possible value to cause an error
 		maxUsedID: maxID,
 	}
